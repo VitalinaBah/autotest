@@ -1,0 +1,130 @@
+# ЛР9: трирівневий конвеєр для набору lab9
+# quick → smoke → regression (4 шарди) → report (об'єднаний HTML + Allure)
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: lab9
+
+jobs:
+  quick:
+    name: quick (lint + types)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: lab9/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npx tsc --noEmit
+
+  smoke:
+    name: smoke (@smoke)
+    needs: quick
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Тег образу збігається з версією @playwright/test (1.63.0)
+    container: mcr.microsoft.com/playwright:v1.63.0-noble
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - run: npx playwright test --grep @smoke
+        env:
+          HOME: /root
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: smoke-report
+          path: |
+            lab9/playwright-report/
+            lab9/test-results/
+          retention-days: 7
+
+  regression:
+    name: regression (shard ${{ matrix.shard }}/4)
+    needs: smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: mcr.microsoft.com/playwright:v1.63.0-noble
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - run: npx playwright test --shard=${{ matrix.shard }}/4 --reporter=blob,allure-playwright
+        env:
+          HOME: /root
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blob-${{ matrix.shard }}
+          path: lab9/blob-report/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: allure-results-${{ matrix.shard }}
+          path: lab9/allure-results/
+          retention-days: 7
+
+  report:
+    name: report (merge)
+    needs: regression
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: lab9/package-lock.json
+      - run: npm ci
+
+      # Об'єднаний HTML-звіт із чотирьох blob-звітів
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: blob-*
+          path: lab9/all-blob-reports
+          merge-multiple: true
+      - run: npx playwright merge-reports --reporter=html ./all-blob-reports
+      - uses: actions/upload-artifact@v4
+        with:
+          name: full-report
+          path: lab9/playwright-report/
+          retention-days: 14
+
+      # Allure: результати всіх шардів в один каталог
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: allure-results-*
+          path: lab9/allure-results
+          merge-multiple: true
+      - run: npx allure generate allure-results --clean -o allure-report
+      - uses: actions/upload-artifact@v4
+        with:
+          name: allure-report
+          path: lab9/allure-report/
+          retention-days: 14
+
+      - name: Підсумок у вкладці Summary
+        if: always()
+        run: |
+          {
+            echo "## Регресійний набір"
+            echo "Результат шардів: **${{ needs.regression.result }}**"
+            echo "Артефакти: full-report (HTML), allure-report, blob-1…4"
+          } >> "$GITHUB_STEP_SUMMARY"
