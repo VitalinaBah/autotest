@@ -1,0 +1,15 @@
+{
+  "name": "qa-automation-lab8",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "playwright test",
+    "test:stability": "playwright test --workers=4 --repeat-each=5"
+  },
+  "devDependencies": {
+    "@faker-js/faker": "^10.6.0",
+    "@playwright/test": "^1.63.0",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

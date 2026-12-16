@@ -1,0 +1,139 @@
+# ЛР9, варіант 4: кешування браузерів Playwright між прогонами без контейнера
+# і порівняння часу з контейнерним варіантом.
+# Перший прогін – промах кешу (браузери завантажуються й зберігаються),
+# повторний (Re-run або workflow_dispatch) – влучання.
+name: Variant 4 – browser cache vs container
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: lab9
+
+jobs:
+  cached:
+    name: no container + browser cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      cache-hit: ${{ steps.pw-cache.outputs.cache-hit }}
+      install-seconds: ${{ steps.install.outputs.seconds }}
+      test-seconds: ${{ steps.tests.outputs.seconds }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: lab9/package-lock.json
+      - run: npm ci
+
+      # Ключ кешу містить точну версію Playwright: нова версія – нові браузери
+      - name: Версія Playwright
+        id: pw-version
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Кеш браузерів
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw-version.outputs.version }}-chromium
+
+      # Промах: завантажити браузер і системні бібліотеки.
+      # Влучання: браузер уже є, ставимо лише системні бібліотеки (apt не кешується).
+      - name: Встановлення браузера
+        id: install
+        run: |
+          start=$(date +%s)
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" = "true" ]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
+          echo "seconds=$(( $(date +%s) - start ))" >> "$GITHUB_OUTPUT"
+
+      - name: Повний набір
+        id: tests
+        env:
+          CI: 'true'
+        run: |
+          start=$(date +%s)
+          set +e
+          npx playwright test
+          code=$?
+          echo "seconds=$(( $(date +%s) - start ))" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: cached-report
+          path: lab9/playwright-report/
+          retention-days: 7
+
+  container:
+    name: container (playwright:v1.63.0-noble)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: mcr.microsoft.com/playwright:v1.63.0-noble
+    outputs:
+      test-seconds: ${{ steps.tests.outputs.seconds }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - name: Повний набір
+        id: tests
+        env:
+          HOME: /root
+          CI: 'true'
+        run: |
+          start=$(date +%s)
+          set +e
+          npx playwright test
+          code=$?
+          echo "seconds=$(( $(date +%s) - start ))" >> "$GITHUB_OUTPUT"
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: container-report
+          path: lab9/playwright-report/
+          retention-days: 7
+
+  compare:
+    name: compare timings
+    needs: [cached, container]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      # Повна тривалість завдання (з підготовкою контейнера) – з API GitHub
+      - name: Таблиця порівняння
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs" \
+            --jq '.jobs[] | select(.name != "compare timings") | [.name, .started_at, .completed_at] | @tsv' > jobs.tsv
+          {
+            echo "## Варіант 4: кеш браузерів vs контейнер (спроба ${{ github.run_attempt }})"
+            echo ""
+            echo "| Завдання | Тривалість завдання, с |"
+            echo "|---|---|"
+            while IFS=$'\t' read -r name start end; do
+              echo "| $name | $(( $(date -d "$end" +%s) - $(date -d "$start" +%s) )) |"
+            done < jobs.tsv
+            echo ""
+            echo "| Показник | Значення |"
+            echo "|---|---|"
+            echo "| Влучання в кеш браузерів | ${{ needs.cached.outputs.cache-hit == 'true' && 'так' || 'ні' }} |"
+            echo "| Встановлення браузера (без контейнера), с | ${{ needs.cached.outputs.install-seconds }} |"
+            echo "| Тести без контейнера, с | ${{ needs.cached.outputs.test-seconds }} |"
+            echo "| Тести в контейнері, с | ${{ needs.container.outputs.test-seconds }} |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
